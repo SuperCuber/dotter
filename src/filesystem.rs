@@ -653,11 +653,13 @@ impl Filesystem for DryRunFilesystem {
         );
         match self.get_state(source).context("get state of source file")? {
             FileState::File(content) => {
-                if self
-                    .get_state(target.parent().context("get parent of target")?)
-                    .context("get state of target's parent")?
-                    == FileState::Directory
-                {
+                let parent = target.parent().context("get parent of target")?;
+                let parent_is_directory = match self.file_states.get(parent) {
+                    Some(state) => matches!(state, FileState::Directory),
+                    // Match the real copy operation through directory symlinks and junctions.
+                    None => parent.is_dir(),
+                };
+                if parent_is_directory {
                     self.file_states
                         .insert(target.into(), FileState::File(content));
                 } else {
@@ -989,6 +991,41 @@ mod test {
             fs.file_states.get(&PathBuf::from("target_dir/target")),
             Some(&FileState::File(Some("John".into())))
         );
+    }
+
+    #[test]
+    fn dry_run_copies_into_a_linked_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("real");
+        let link = temp.path().join("linked");
+        fs::create_dir(&dir).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        #[cfg(windows)]
+        {
+            // A junction does not require Administrator or Developer Mode.
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mklink: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let mut filesystem = DryRunFilesystem::new();
+        let source = temp.path().join("source");
+        let target = link.join("target");
+        filesystem.write(&source, "rendered".into()).unwrap();
+
+        filesystem.copy_file(&source, &target, &None).unwrap();
+        assert_eq!(filesystem.read_to_string(&target).unwrap(), "rendered");
+        assert!(!dir.join("target").exists());
     }
 
     #[test]
