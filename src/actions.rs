@@ -170,11 +170,21 @@ pub fn delete_template(
     info!("{} template {:?} -> {:?}", "[-]".red(), source, target);
 
     let comparison = fs
-        .compare_template(target, cache)
+        .compare_template(source, target, cache)
         .context("detect templated file's current state")?;
     debug!("Current state: {}", comparison);
 
     match comparison {
+        TemplateComparison::TargetIsSource => {
+            warn!(
+                "Deleting template {:?} -> {:?} but {}. Deleting cache only.",
+                source, target, comparison
+            );
+            if let Err(e) = perform_cache_deletion(fs, cache) {
+                debug!("Could not delete template cache: {:?}", e);
+            }
+            Ok(true)
+        }
         TemplateComparison::Identical => {
             debug!("Performing deletion");
             perform_cache_deletion(fs, cache).context("perform cache deletion")?;
@@ -321,11 +331,19 @@ pub fn create_template(
     );
 
     let comparison = fs
-        .compare_template(&target.target, cache)
+        .compare_template(source, &target.target, cache)
         .context("detect templated file's current state")?;
     debug!("Current state: {}", comparison);
 
     match comparison {
+        TemplateComparison::TargetIsSource => {
+            anyhow::bail!(
+                "creating template {:?} -> {:?} but {}, refusing to overwrite it",
+                source,
+                target.target,
+                comparison
+            );
+        }
         TemplateComparison::BothMissing => {
             debug!("Performing creation");
             fs.create_dir_all(
@@ -472,11 +490,19 @@ pub fn update_template(
 ) -> Result<bool> {
     debug!("Updating template {:?} -> {:?}...", source, target.target);
     let comparison = fs
-        .compare_template(&target.target, cache)
+        .compare_template(source, &target.target, cache)
         .context("detect templated file's current state")?;
     debug!("Current state: {}", comparison);
 
     match comparison {
+        TemplateComparison::TargetIsSource => {
+            anyhow::bail!(
+                "updating template {:?} -> {:?} but {}, refusing to overwrite it",
+                source,
+                target.target,
+                comparison
+            );
+        }
         TemplateComparison::Identical => {
             debug!("Performing update");
             difference::print_template_diff(

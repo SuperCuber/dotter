@@ -729,11 +729,12 @@ mod test {
         fs.expect_compare_template()
             .times(1)
             .with(
+                function(path_eq("b_in")),
                 function(path_eq("b_out")),
                 function(path_eq("cache/b_cache")),
             )
             .in_sequence(&mut seq)
-            .returning(|_, _| Ok(TemplateComparison::BothMissing));
+            .returning(|_, _, _| Ok(TemplateComparison::BothMissing));
         fs.expect_create_dir_all()
             .times(1)
             .with(function(path_eq("")), eq(None)) // parent of b_out
@@ -822,11 +823,12 @@ mod test {
         fs.expect_compare_template()
             .times(1)
             .with(
+                function(path_eq("b_in")),
                 function(path_eq("b_out")),
                 function(path_eq("cache/b_cache")),
             )
             .in_sequence(&mut seq)
-            .returning(|_, _| Ok(TemplateComparison::Changed));
+            .returning(|_, _, _| Ok(TemplateComparison::Changed));
 
         // Reality
         let mut runner = actions::RealActionRunner::new(
@@ -849,6 +851,111 @@ mod test {
                     &PathBuf::from("b_in"),
                     &PathBuf::from("cache/b_cache"),
                     &PathBuf::from("b_out").into(),
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn low_level_template_target_is_source() {
+        // Regression test for #218: a directory deployed as a single symlink, with a
+        // template inside it, makes the template's target resolve back to its own source.
+        // Forcing must not delete the source.
+        let dir = std::env::temp_dir().join(format!(
+            "dotter-template-target-is-source-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let source_dir = dir.join("files/nvim");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("keys.lua");
+        std::fs::write(&source, "source contents").unwrap();
+        let link_dir = dir.join("config_nvim");
+        std::os::unix::fs::symlink(&source_dir, &link_dir).unwrap();
+        let target = link_dir.join("keys.lua");
+        let cache = dir.join("cache/keys.lua");
+
+        let mut fs = crate::filesystem::RealFilesystem::new(true);
+        let handlebars = handlebars::Handlebars::new();
+        let variables = toml::map::Map::new();
+        let mut runner = actions::RealActionRunner::new(&mut fs, &handlebars, &variables, true, 3);
+
+        let created = runner.create_template(&source, &cache, &target.clone().into());
+        let updated = runner.update_template(&source, &cache, &target.clone().into());
+        // A template that is already cached can still be removed from the cache
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, "cached contents").unwrap();
+        let deleted = runner.delete_template(&source, &cache, &target);
+
+        let source_contents = std::fs::read_to_string(&source);
+        let cache_exists = cache.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(source_contents.unwrap(), "source contents");
+        assert!(created.is_err());
+        assert!(updated.is_err());
+        assert!(deleted.unwrap());
+        assert!(!cache_exists);
+    }
+
+    #[test]
+    fn low_level_template_target_is_source_force() {
+        // Setup
+        let mut fs = crate::filesystem::MockFilesystem::new();
+        let mut seq = mockall::Sequence::new();
+
+        let handlebars = handlebars::Handlebars::new();
+        let variables = toml::map::Map::new();
+
+        // Expectation: only the comparison happens, nothing is removed or written,
+        // even with force
+        fs.expect_compare_template()
+            .times(1)
+            .with(
+                function(path_eq("b_in")),
+                function(path_eq("b_out")),
+                function(path_eq("cache/b_cache")),
+            )
+            .in_sequence(&mut seq)
+            .returning(|_, _, _| Ok(TemplateComparison::TargetIsSource));
+
+        // delete_template: only the cache is removed, never the target
+        fs.expect_compare_template()
+            .times(1)
+            .with(
+                function(path_eq("b_in")),
+                function(path_eq("b_out")),
+                function(path_eq("cache/b_cache")),
+            )
+            .in_sequence(&mut seq)
+            .returning(|_, _, _| Ok(TemplateComparison::TargetIsSource));
+        fs.expect_remove_file()
+            .times(1)
+            .with(function(path_eq("cache/b_cache")))
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        fs.expect_delete_parents()
+            .times(1)
+            .with(function(path_eq("cache/b_cache")), eq(true))
+            .in_sequence(&mut seq)
+            .returning(|_, _| Ok(()));
+
+        // Reality
+        let mut runner = actions::RealActionRunner::new(&mut fs, &handlebars, &variables, true, 3);
+        runner
+            .create_template(
+                &PathBuf::from("b_in"),
+                &PathBuf::from("cache/b_cache"),
+                &PathBuf::from("b_out").into(),
+            )
+            .unwrap_err();
+        assert!(
+            runner
+                .delete_template(
+                    &PathBuf::from("b_in"),
+                    &PathBuf::from("cache/b_cache"),
+                    &PathBuf::from("b_out"),
                 )
                 .unwrap()
         );
