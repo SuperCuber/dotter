@@ -47,7 +47,12 @@ pub trait Filesystem {
     fn compare_symlink(&mut self, source: &Path, link: &Path) -> Result<SymlinkComparison>;
 
     /// Check state of expected symbolic link on disk
-    fn compare_template(&mut self, target: &Path, cache: &Path) -> Result<TemplateComparison>;
+    fn compare_template(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        cache: &Path,
+    ) -> Result<TemplateComparison>;
 
     /// Removes a file or folder, elevating privileges if needed
     fn remove_file(&mut self, path: &Path) -> Result<()>;
@@ -110,7 +115,15 @@ impl Filesystem for RealFilesystem {
         compare_symlink(source, source_state, link_state)
     }
 
-    fn compare_template(&mut self, target: &Path, cache: &Path) -> Result<TemplateComparison> {
+    fn compare_template(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        cache: &Path,
+    ) -> Result<TemplateComparison> {
+        if is_same_file(source, target) {
+            return Ok(TemplateComparison::TargetIsSource);
+        }
         let target_state = get_file_state(target).context("get state of target")?;
         trace!("Target state: {:#?}", target_state);
         let cache_state = get_file_state(cache).context("get state of cache")?;
@@ -276,7 +289,15 @@ impl Filesystem for RealFilesystem {
         compare_symlink(source, source_state, link_state)
     }
 
-    fn compare_template(&mut self, target: &Path, cache: &Path) -> Result<TemplateComparison> {
+    fn compare_template(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        cache: &Path,
+    ) -> Result<TemplateComparison> {
+        if is_same_file(source, target) {
+            return Ok(TemplateComparison::TargetIsSource);
+        }
         let target_state = get_file_state(target).context("get state of target")?;
         let cache_state = get_file_state(cache).context("get state of cache")?;
 
@@ -576,7 +597,15 @@ impl Filesystem for DryRunFilesystem {
         compare_symlink(source, source_state, link_state)
     }
 
-    fn compare_template(&mut self, target: &Path, cache: &Path) -> Result<TemplateComparison> {
+    fn compare_template(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        cache: &Path,
+    ) -> Result<TemplateComparison> {
+        if is_same_file(source, target) {
+            return Ok(TemplateComparison::TargetIsSource);
+        }
         let target_state = if let Some(state) = self.file_states.get(target) {
             debug!("Cached (probably not actual) target state: {:?}", state);
             state.clone()
@@ -762,6 +791,7 @@ pub enum TemplateComparison {
     Changed,
     TargetNotRegularFile,
     BothMissing,
+    TargetIsSource,
 }
 
 impl std::fmt::Display for TemplateComparison {
@@ -774,6 +804,7 @@ impl std::fmt::Display for TemplateComparison {
             Changed => "target contents were changed",
             TargetNotRegularFile => "target already exists and isn't a regular file",
             BothMissing => "cache and target are missing",
+            TargetIsSource => "target is the template's own source file",
         }
         .fmt(f)
     }
@@ -799,6 +830,12 @@ fn compare_template(target_state: FileState, cache_state: FileState) -> Template
 pub fn real_path(path: &Path) -> Result<PathBuf, io::Error> {
     let path = std::fs::canonicalize(path)?;
     Ok(platform_dunce(&path))
+}
+
+/// Returns true if `target` resolves to the same file as `source`,
+/// for example through a symlinked parent directory.
+fn is_same_file(source: &Path, target: &Path) -> bool {
+    matches!((real_path(source), real_path(target)), (Ok(s), Ok(t)) if s == t)
 }
 
 pub fn ask_boolean(prompt: &str) -> bool {
@@ -931,6 +968,7 @@ mod test {
 
         assert_eq!(
             fs.compare_template(
+                &PathBuf::from("source"),
                 &PathBuf::from("target_dir/target"),
                 &PathBuf::from("cache_dir/cache")
             )
