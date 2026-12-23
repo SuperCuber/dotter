@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Error as _, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::filesystem;
 
@@ -56,11 +58,44 @@ pub enum FileTarget {
 
 // Shims to allow Serde to represent FileTarget::Automatic as untagged while the
 // remaining variants are differentiated by an internal tag as defined below
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 enum FileTargetOuterRepr {
     Simple(PathBuf),
     Complex(FileTargetInnerRepr),
+}
+
+// Implemented by hand since the derived implementation for untagged enums
+// discards the reason why each variant failed to deserialize
+impl<'de> Deserialize<'de> for FileTargetOuterRepr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FileTargetVisitor;
+
+        impl<'de> Visitor<'de> for FileTargetVisitor {
+            type Value = FileTargetOuterRepr;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a target path or a table with `target` and `type`")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, path: &str) -> Result<Self::Value, E> {
+                Ok(FileTargetOuterRepr::Simple(path.into()))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let table = toml::Value::deserialize(MapAccessDeserializer::new(map))?;
+                // The error's location is lost when deserializing packages, so
+                // show the table itself
+                FileTargetInnerRepr::deserialize(table.clone())
+                    .map(FileTargetOuterRepr::Complex)
+                    .map_err(|e| {
+                        A::Error::custom(format!("invalid file target {table}: {}", e.message()))
+                    })
+            }
+        }
+
+        deserializer.deserialize_any(FileTargetVisitor)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -663,6 +698,33 @@ mod test {
             "#,
         )
         .unwrap_err();
+    }
+
+    #[test]
+    fn invalid_file_target_errors() {
+        let error = |target: &str| {
+            toml::from_str::<GlobalConfig>(&format!("[cat.files]\ncat = {target}"))
+                .unwrap_err()
+                .message()
+                .to_string()
+        };
+
+        assert_eq!(
+            error("{ owner = 0, target = '~/.QuarticCat' }"),
+            r#"invalid file target { owner = 0, target = "~/.QuarticCat" }: missing field `type`"#
+        );
+        assert!(
+            error("{ target = '~/.QuarticCat', type = 'symbolic', recursive = false }")
+                .contains("unknown field `recursive`")
+        );
+        assert!(
+            error("{ target = '~/.QuarticCat', type = 'whatever' }")
+                .contains("unknown variant `whatever`, expected `symbolic` or `template`")
+        );
+        assert!(
+            error("['~/.QuarticCat']")
+                .contains("expected a target path or a table with `target` and `type`")
+        );
     }
 
     #[test]
