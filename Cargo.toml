@@ -50,7 +50,7 @@ mockall = "0.12.1"
 dunce = "1.*"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.180"
+nix = { version = "0.30.1", features = ["user"] }
 
 [profile.release]
 strip = true
