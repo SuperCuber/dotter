@@ -801,6 +801,166 @@ mod test {
     }
 
     #[test]
+    fn low_level_unchanged_template() {
+        // Setup
+        let opt = Options::default();
+        let handlebars = handlebars::Handlebars::new();
+        let mut variables = toml::map::Map::new();
+        variables.insert("greeting".into(), "Hello".into());
+
+        let owner = Some(crate::config::UnixUser::Name("root".into()));
+        let mut target: TemplateTarget = "out".into();
+        target.owner = owner.clone();
+        target.append = Some("\n".into());
+
+        // Expectation: never rewrite either file, and only fix metadata that differs.
+        for (owner_matches, permissions_match) in
+            [(true, true), (false, true), (true, false), (false, false)]
+        {
+            let mut fs = crate::filesystem::MockFilesystem::new();
+            let mut seq = mockall::Sequence::new();
+            fs.expect_compare_template()
+                .times(1)
+                .with(function(path_eq("out")), function(path_eq("cache/in")))
+                .in_sequence(&mut seq)
+                .returning(|_, _| Ok(TemplateComparison::Identical(Some("Hello!\n".into()))));
+            fs.expect_read_to_string()
+                .times(1)
+                .with(function(path_eq("in")))
+                .in_sequence(&mut seq)
+                .returning(|_| Ok("{{greeting}}!".into()));
+            fs.expect_owner_matches()
+                .times(1)
+                .with(function(path_eq("out")), eq(owner.clone()))
+                .in_sequence(&mut seq)
+                .returning(move |_, _| Ok(owner_matches));
+            if !owner_matches {
+                fs.expect_set_owner()
+                    .times(1)
+                    .with(function(path_eq("out")), eq(owner.clone()))
+                    .in_sequence(&mut seq)
+                    .returning(|_, _| Ok(()));
+            }
+            fs.expect_permissions_match()
+                .times(1)
+                .with(function(path_eq("in")), function(path_eq("out")))
+                .in_sequence(&mut seq)
+                .returning(move |_, _| Ok(permissions_match));
+            if !permissions_match {
+                fs.expect_copy_permissions()
+                    .times(1)
+                    .with(
+                        function(path_eq("in")),
+                        function(path_eq("out")),
+                        eq(owner.clone()),
+                    )
+                    .in_sequence(&mut seq)
+                    .returning(|_, _, _| Ok(()));
+            }
+
+            // Reality
+            let mut runner = actions::RealActionRunner::new(
+                &mut fs,
+                &handlebars,
+                &variables,
+                opt.force,
+                opt.diff_context_lines,
+            );
+            assert!(
+                runner
+                    .update_template(&PathBuf::from("in"), &PathBuf::from("cache/in"), &target)
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn low_level_update_template() {
+        // Setup
+        let mut fs = crate::filesystem::MockFilesystem::new();
+        let mut seq = mockall::Sequence::new();
+
+        let opt = Options::default();
+        let handlebars = handlebars::Handlebars::new();
+        let mut variables = toml::map::Map::new();
+        variables.insert("greeting".into(), "Hello".into());
+
+        let owner = Some(crate::config::UnixUser::Name("root".into()));
+        let mut b_out: TemplateTarget = "b_out".into();
+        b_out.owner = owner.clone();
+
+        // Expectation:
+        // Changed variable: the target still matches the cache, but the rendered template differs.
+        fs.expect_compare_template()
+            .times(1)
+            .with(
+                function(path_eq("b_out")),
+                function(path_eq("cache/b_cache")),
+            )
+            .in_sequence(&mut seq)
+            .returning(|_, _| Ok(TemplateComparison::Identical(Some("Hi!".into()))));
+        fs.expect_read_to_string()
+            .times(1)
+            .with(function(path_eq("b_in")))
+            .in_sequence(&mut seq)
+            .returning(|_| Ok("{{greeting}}!".into()));
+        fs.expect_set_owner()
+            .times(1)
+            .with(function(path_eq("b_out")), eq(owner.clone()))
+            .in_sequence(&mut seq)
+            .returning(|_, _| Ok(()));
+        fs.expect_create_dir_all()
+            .times(1)
+            .with(function(path_eq("cache")), eq(None))
+            .in_sequence(&mut seq)
+            .returning(|_, _| Ok(()));
+        fs.expect_write()
+            .times(1)
+            .with(
+                function(path_eq("cache/b_cache")),
+                eq(String::from("Hello!")),
+            )
+            .in_sequence(&mut seq)
+            .returning(|_, _| Ok(()));
+        fs.expect_copy_file()
+            .times(1)
+            .with(
+                function(path_eq("cache/b_cache")),
+                function(path_eq("b_out")),
+                eq(owner.clone()),
+            )
+            .in_sequence(&mut seq)
+            .returning(|_, _, _| Ok(()));
+        fs.expect_copy_permissions()
+            .times(1)
+            .with(
+                function(path_eq("b_in")),
+                function(path_eq("b_out")),
+                eq(owner),
+            )
+            .in_sequence(&mut seq)
+            .returning(|_, _, _| Ok(()));
+
+        // Reality
+        let mut runner = actions::RealActionRunner::new(
+            &mut fs,
+            &handlebars,
+            &variables,
+            opt.force,
+            opt.diff_context_lines,
+        );
+        assert!(
+            runner
+                .update_template(
+                    &PathBuf::from("b_in"),
+                    &PathBuf::from("cache/b_cache"),
+                    &b_out,
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn low_level_skip() {
         // Setup
         let mut fs = crate::filesystem::MockFilesystem::new();

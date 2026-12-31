@@ -175,7 +175,7 @@ pub fn delete_template(
     debug!("Current state: {}", comparison);
 
     match comparison {
-        TemplateComparison::Identical => {
+        TemplateComparison::Identical(_) => {
             debug!("Performing deletion");
             perform_cache_deletion(fs, cache).context("perform cache deletion")?;
             perform_template_target_deletion(fs, target)
@@ -340,7 +340,7 @@ pub fn create_template(
                 .context("perform template cache")?;
             Ok(true)
         }
-        TemplateComparison::OnlyCacheExists | TemplateComparison::Identical => {
+        TemplateComparison::OnlyCacheExists | TemplateComparison::Identical(_) => {
             warn!(
                 "Creating template {:?} -> {:?} but cache file already exists. This is probably a result of an error in the last run.",
                 source, target.target
@@ -477,7 +477,22 @@ pub fn update_template(
     debug!("Current state: {}", comparison);
 
     match comparison {
-        TemplateComparison::Identical => {
+        TemplateComparison::Identical(contents) => {
+            // The target matches the cache, but the template or its variables may have changed.
+            let rendered = render_template(source, Some(target), fs, handlebars, variables)?;
+            if contents.as_ref() == Some(&rendered) {
+                if !fs.owner_matches(&target.target, &target.owner)? {
+                    fs.set_owner(&target.target, &target.owner)
+                        .context("set target file owner")?;
+                }
+                // Check after chown, which can clear the setuid and setgid bits.
+                if !fs.permissions_match(source, &target.target)? {
+                    fs.copy_permissions(source, &target.target, &target.owner)
+                        .context("copy permissions from source to target")?;
+                }
+                return Ok(true);
+            }
+
             debug!("Performing update");
             difference::print_template_diff(
                 source,
@@ -488,7 +503,7 @@ pub fn update_template(
             );
             fs.set_owner(&target.target, &target.owner)
                 .context("set target file owner")?;
-            perform_template_deploy(source, cache, Some(target), fs, handlebars, variables)
+            deploy_rendered_template(source, cache, Some(target), fs, rendered)
                 .context("perform template cache")?;
             Ok(true)
         }
@@ -575,6 +590,17 @@ pub(crate) fn perform_template_deploy(
     handlebars: &Handlebars<'_>,
     variables: &Variables,
 ) -> Result<()> {
+    let rendered = render_template(source, target, fs, handlebars, variables)?;
+    deploy_rendered_template(source, cache, target, fs, rendered)
+}
+
+fn render_template(
+    source: &Path,
+    target: Option<&TemplateTarget>,
+    fs: &mut dyn Filesystem,
+    handlebars: &Handlebars<'_>,
+    variables: &Variables,
+) -> Result<String> {
     let file_contents = fs
         .read_to_string(source)
         .context("read template source file")?;
@@ -582,10 +608,18 @@ pub(crate) fn perform_template_deploy(
         Some(t) => t.apply_actions(file_contents),
         None => file_contents,
     };
-    let rendered = handlebars
+    handlebars
         .render_template(&file_contents, variables)
-        .context("render template")?;
+        .context("render template")
+}
 
+fn deploy_rendered_template(
+    source: &Path,
+    cache: &Path,
+    target: Option<&TemplateTarget>,
+    fs: &mut dyn Filesystem,
+    rendered: String,
+) -> Result<()> {
     // Cache
     fs.create_dir_all(cache.parent().context("get parent of cache file")?, &None)
         .context("create parent for cache file")?;

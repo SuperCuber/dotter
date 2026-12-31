@@ -72,9 +72,15 @@ pub trait Filesystem {
     /// Target file will be owned by the selected user. Privileges elevated as needed.
     fn copy_file(&mut self, source: &Path, target: &Path, owner: &Option<UnixUser>) -> Result<()>;
 
+    /// Check ownership against the specified user or the current user if omitted.
+    fn owner_matches(&self, file: &Path, owner: &Option<UnixUser>) -> Result<bool>;
+
     /// If `owner.is_some`, elevates privileges and sets file to that owner
     /// If `owner.is_none`, ensures file is owned by the current user (elevating privileges if needed)
     fn set_owner(&mut self, file: &Path, owner: &Option<UnixUser>) -> Result<()>;
+
+    /// Check whether source and target have the same file mode.
+    fn permissions_match(&self, source: &Path, target: &Path) -> Result<bool>;
 
     /// Copy file mode, elevating privileges as needed. (Does not change owner)
     fn copy_permissions(
@@ -197,11 +203,20 @@ impl Filesystem for RealFilesystem {
         Ok(())
     }
 
+    fn owner_matches(&self, _file: &Path, _owner: &Option<UnixUser>) -> Result<bool> {
+        // The owner field is ignored on Windows.
+        Ok(true)
+    }
+
     fn set_owner(&mut self, file: &Path, owner: &Option<UnixUser>) -> Result<()> {
         if owner.is_some() {
             warn!("ignoring `owner` field on file {:?}", file);
         }
         Ok(())
+    }
+
+    fn permissions_match(&self, source: &Path, target: &Path) -> Result<bool> {
+        permissions_match(source, target)
     }
 
     fn copy_permissions(
@@ -257,13 +272,6 @@ impl RealFilesystem {
             debug!("Elevating permissions ({})", goal.as_ref());
         }
         Command::new("sudo")
-    }
-
-    fn is_owned_by_user(path: &Path) -> Result<bool> {
-        use std::os::unix::fs::MetadataExt;
-        let file_uid = path.metadata().context("get file metadata")?.uid();
-        let process_uid = unsafe { libc::geteuid() };
-        Ok(file_uid == process_uid)
     }
 }
 
@@ -457,10 +465,14 @@ impl Filesystem for RealFilesystem {
         Ok(())
     }
 
+    fn owner_matches(&self, file: &Path, owner: &Option<UnixUser>) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let file_uid = file.metadata().context("get file metadata")?.uid();
+        uid_matches(file_uid, owner)
+    }
+
     fn set_owner(&mut self, file: &Path, owner: &Option<UnixUser>) -> Result<()> {
-        if Self::is_owned_by_user(file).context("detect if file is owned by the current user")?
-            && owner.is_none()
-        {
+        if owner.is_none() && self.owner_matches(file, owner)? {
             // Nothing to do, no need to elevate
             return Ok(());
         }
@@ -483,6 +495,10 @@ impl Filesystem for RealFilesystem {
 
         anyhow::ensure!(success, "sudo chown command failed");
         Ok(())
+    }
+
+    fn permissions_match(&self, source: &Path, target: &Path) -> Result<bool> {
+        permissions_match(source, target)
     }
 
     fn copy_permissions(
@@ -671,9 +687,18 @@ impl Filesystem for DryRunFilesystem {
         }
     }
 
+    fn owner_matches(&self, _file: &Path, _owner: &Option<UnixUser>) -> Result<bool> {
+        // Dry runs don't track ownership or file modes.
+        Ok(true)
+    }
+
     fn set_owner(&mut self, file: &Path, owner: &Option<UnixUser>) -> Result<()> {
         debug!("Setting owner of file {:?} to {:?}", file, owner);
         Ok(())
+    }
+
+    fn permissions_match(&self, _source: &Path, _target: &Path) -> Result<bool> {
+        Ok(true)
     }
 
     fn copy_permissions(
@@ -691,6 +716,25 @@ impl Filesystem for DryRunFilesystem {
 }
 
 // === Comparisons ===
+
+#[cfg(unix)]
+fn uid_matches(file_uid: u32, owner: &Option<UnixUser>) -> Result<bool> {
+    use nix::unistd::{User, geteuid};
+
+    Ok(match owner {
+        None => file_uid == geteuid().as_raw(),
+        Some(UnixUser::Uid(uid)) => u32::try_from(*uid) == Ok(file_uid),
+        Some(UnixUser::Name(name)) => User::from_name(name)
+            .context("look up target owner")?
+            .is_some_and(|user| user.uid.as_raw() == file_uid),
+    })
+}
+
+fn permissions_match(source: &Path, target: &Path) -> Result<bool> {
+    let source = source.metadata().context("get source metadata")?;
+    let target = target.metadata().context("get target metadata")?;
+    Ok(source.permissions() == target.permissions())
+}
 
 fn get_file_state(path: &Path) -> Result<FileState> {
     if let Ok(target) = fs::read_link(path) {
@@ -756,7 +800,8 @@ fn compare_symlink(
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TemplateComparison {
-    Identical,
+    /// Contents of both files, or None for invalid UTF-8.
+    Identical(Option<String>),
     OnlyCacheExists,
     OnlyTargetExists,
     Changed,
@@ -768,7 +813,7 @@ impl std::fmt::Display for TemplateComparison {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
         use self::TemplateComparison::*;
         match self {
-            Identical => "target and cache's contents are equal",
+            Identical(_) => "target and cache's contents are equal",
             OnlyCacheExists => "target doesn't exist",
             OnlyTargetExists => "cache doesn't exist",
             Changed => "target contents were changed",
@@ -783,7 +828,7 @@ fn compare_template(target_state: FileState, cache_state: FileState) -> Template
     match (target_state, cache_state) {
         (FileState::File(t), FileState::File(c)) => {
             if t == c {
-                TemplateComparison::Identical
+                TemplateComparison::Identical(t)
             } else {
                 TemplateComparison::Changed
             }
@@ -881,6 +926,17 @@ pub fn platform_dunce(path: &Path) -> PathBuf {
 mod test {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn template_owner() {
+        let root = Some(UnixUser::Name("root".into()));
+        assert!(uid_matches(0, &root).unwrap());
+        assert!(!uid_matches(1, &root).unwrap());
+        assert!(uid_matches(42, &Some(UnixUser::Uid(42))).unwrap());
+        assert!(!uid_matches(0, &Some(UnixUser::Uid(42))).unwrap());
+        assert!(uid_matches(nix::unistd::geteuid().as_raw(), &None).unwrap());
+    }
+
     #[test]
     fn simple_remove() {
         let mut fs = DryRunFilesystem::new();
@@ -969,6 +1025,14 @@ mod test {
         .unwrap();
 
         // Verify all actions
+        assert_eq!(
+            fs.compare_template(
+                &PathBuf::from("target_dir/target"),
+                &PathBuf::from("cache_dir/cache")
+            )
+            .unwrap(),
+            TemplateComparison::Identical(Some("John".into()))
+        );
         assert_eq!(
             fs.file_states.get(&PathBuf::from("source")),
             Some(&FileState::File(Some("{{name}}".into())))
